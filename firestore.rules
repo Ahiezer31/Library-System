@@ -1,0 +1,179 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    // Change to true to require a verified email address (Google accounts are always verified).
+    function requireVerified() { return false; }
+    function verifiedOk() { return !requireVerified() || request.auth.token.email_verified == true; }
+    // signed in, has a library profile, is not suspended
+    function active() {
+      return signedIn() && verifiedOk()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().get('disabled', false) == false;
+    }
+    function isStaff() { return active() && profile().role in ['Librarian', 'Admin']; }
+    function isAdmin() { return active() && profile().role == 'Admin'; }
+    // optional student details: short text only
+    function detailsOk() {
+      let d = request.resource.data;
+      return d.get('studentId', '') is string && d.get('studentId', '').size() <= 30
+        && d.get('section', '') is string && d.get('section', '').size() <= 40
+        && d.get('level', '') is string && d.get('level', '').size() <= 30;
+    }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // One profile per sign-in. Roles live here, so they cannot be edited from the browser by their owner.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      // new accounts can only create themselves as a Member, with their own sign-in email
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'createdAt', 'studentId', 'section', 'level'])
+        && detailsOk()
+        && request.resource.data.role == 'Member'
+        && request.resource.data.name is string && request.resource.data.name.size() <= 100
+        && request.resource.data.email.lower() == request.auth.token.email.lower();
+      // only an Admin can change a role or suspend an account, and never another Admin
+      allow update: if isAdmin()
+        && changedOnly(['role', 'disabled', 'studentId', 'section', 'level'])
+        && detailsOk()
+        && resource.data.role != 'Admin'
+        && request.resource.data.role in ['Member', 'Librarian'];
+      // members can edit only their own reminder settings, saved titles and student details
+      allow update: if active() && request.auth.uid == uid
+        && changedOnly(['phone', 'notify', 'wishlist', 'studentId', 'section', 'level'])
+        && detailsOk()
+        && request.resource.data.get('phone', '') is string && request.resource.data.get('phone', '').size() <= 20
+        && request.resource.data.get('wishlist', []) is list && request.resource.data.get('wishlist', []).size() <= 100
+        && request.resource.data.get('notify', {'email': true, 'sms': false}).keys().hasOnly(['email', 'sms']);
+      allow delete: if false;
+      // Admin accounts are created by editing the role field in the Firebase console.
+    }
+
+    // Each title is one document with several copies:
+    //   copies: total copies | loans: { memberUid: {name, at, due} } | holds: { memberUid: {name, ts} } | wait: [ {uid, name} ]
+    match /items/{code} {
+      allow read: if active();
+      allow create, delete: if isStaff();
+      allow update: if isStaff() || (active() && changedOnly(['loans', 'holds', 'wait']) && memberMove());
+
+      // The only changes a plain Member may make to a title: take/return/pick up THEIR OWN copy, or join the queue.
+      function memberMove() {
+        let b = resource.data;
+        let a = request.resource.data;
+        let u = request.auth.uid;
+        let n = profile().name;
+        let used = b.loans.keys().size() + b.holds.keys().size();
+        return
+          // borrow a free copy (only when nobody is waiting)
+          (b.maint == false && b.arch == false && b.wait.size() == 0 && b.copies > used
+            && !(u in b.loans) && !(u in b.holds)
+            && a.loans.diff(b.loans).affectedKeys().hasOnly([u]) && (u in a.loans) && a.loans[u].name == n
+            && a.holds == b.holds && a.wait == b.wait)
+          // join the queue when every copy is out
+          || (b.copies <= used && !(u in b.loans) && !(u in b.holds)
+            && a.loans == b.loans && a.holds == b.holds
+            && a.wait.size() == b.wait.size() + 1
+            && a.wait[b.wait.size()].uid == u && a.wait[b.wait.size()].name == n)
+          // return their own copy; the freed copy is reserved for the next person in the queue
+          || ((u in b.loans) && !(u in a.loans)
+            && a.loans.diff(b.loans).affectedKeys().hasOnly([u])
+            && (b.wait.size() == 0
+              ? (a.holds == b.holds && a.wait == b.wait)
+              : (a.wait.size() == b.wait.size() - 1 && (b.wait[0].uid in a.holds)
+                 && a.holds.diff(b.holds).affectedKeys().hasOnly([b.wait[0].uid]))))
+          // pick up a copy reserved for them
+          || ((u in b.holds) && !(u in a.holds) && (u in a.loans) && !(u in b.loans)
+            && a.holds.diff(b.holds).affectedKeys().hasOnly([u])
+            && a.loans.diff(b.loans).affectedKeys().hasOnly([u])
+            && a.wait == b.wait)
+          // renew their own loan once: only the due date moves forward (at most 45 days), and only when nobody is waiting
+          || ((u in b.loans) && (u in a.loans) && b.wait.size() == 0
+            && a.loans.diff(b.loans).affectedKeys().hasOnly([u])
+            && a.holds == b.holds && a.wait == b.wait
+            && a.loans[u].name == b.loans[u].name && a.loans[u].at == b.loans[u].at
+            && b.loans[u].get('renewals', 0) == 0 && a.loans[u].renewals == 1
+            && a.loans[u].due > b.loans[u].due && a.loans[u].due <= b.loans[u].due + 3888000000);
+      }
+    }
+
+    match /fines/{id} {
+      allow read: if active() && (isStaff() || resource.data.uid == request.auth.uid);
+      allow create: if active() && request.resource.data.paid == false
+        && (isStaff() || request.resource.data.uid == request.auth.uid);
+      // staff record a payment: paid becomes true, with how it was paid (cash or gcash) and an optional GCash reference
+      // (method 'waived' = the fine was cancelled by staff, with a reason)
+      allow update: if isStaff() && changedOnly(['paid', 'method', 'ref', 'paidAt', 'paidBy', 'reason'])
+        && request.resource.data.paid == true && request.resource.data.method in ['cash', 'gcash', 'waived']
+        && request.resource.data.get('reason', '') is string && request.resource.data.get('reason', '').size() <= 200;
+      // staff reduce an unpaid fine to a smaller amount, with a reason
+      allow update: if isStaff() && resource.data.paid == false
+        && changedOnly(['amount', 'origAmount', 'reason', 'adjBy', 'adjAt'])
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.amount < resource.data.amount
+        && request.resource.data.origAmount is number
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 200;
+      allow delete: if false;
+    }
+
+    // Support tickets: one document per ticket, with the conversation in a messages list.
+    // Members open and read their own; staff read all and can reply or close. Each change may add at most one new message.
+    match /tickets/{id} {
+      function ticketAppend() {
+        let b = resource.data.messages;
+        let a = request.resource.data.messages;
+        return a.size() == b.size() + 1 && a[0:b.size()] == b
+          && a[b.size()].by == request.auth.uid && a[b.size()].text is string && a[b.size()].text.size() <= 2000;
+      }
+      allow read: if active() && (isStaff() || resource.data.uid == request.auth.uid);
+      allow create: if active() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'topic', 'subject', 'status', 'createdAt', 'updatedAt', 'messages'])
+        && request.resource.data.status == 'open'
+        && request.resource.data.subject is string && request.resource.data.subject.size() <= 120
+        && request.resource.data.messages.size() == 1
+        && request.resource.data.messages[0].by == request.auth.uid
+        && request.resource.data.messages[0].text.size() <= 2000;
+      allow update: if active() && (
+        (isStaff() && changedOnly(['status', 'updatedAt']) && request.resource.data.status in ['open', 'answered', 'closed'])
+        || (isStaff() && changedOnly(['messages', 'status', 'updatedAt']) && request.resource.data.status in ['open', 'answered', 'closed'] && ticketAppend())
+        || (resource.data.uid == request.auth.uid && changedOnly(['messages', 'status', 'updatedAt']) && request.resource.data.status == 'open' && ticketAppend()));
+      allow delete: if isAdmin();
+    }
+
+    // Settings. Everyone signed in can read them; only an Admin can change them.
+    //   payment: the GCash QR picture | library: opening hours and closed days
+    match /settings/{id} {
+      allow read: if active();
+      allow write: if isAdmin() && (
+        (id == 'payment' && request.resource.data.keys().hasOnly(['gcashQr', 'updatedAt'])
+          && request.resource.data.gcashQr is string && request.resource.data.gcashQr.size() < 400000)
+        || (id == 'library' && request.resource.data.keys().hasOnly(['hours', 'closedWeekdays', 'closedDates', 'updatedAt'])
+          && request.resource.data.get('hours', '') is string && request.resource.data.get('hours', '').size() <= 80
+          && request.resource.data.get('closedWeekdays', []) is list && request.resource.data.get('closedWeekdays', []).size() <= 6
+          && request.resource.data.get('closedDates', []) is list && request.resource.data.get('closedDates', []).size() <= 400));
+    }
+
+    // Book reviews: one per member per title (document id = code + "__" + uid), 1 to 5 stars and up to 300 characters.
+    match /reviews/{id} {
+      allow read: if active();
+      allow create, update: if active() && request.resource.data.uid == request.auth.uid
+        && id == request.resource.data.code + '__' + request.auth.uid
+        && request.resource.data.keys().hasOnly(['code', 'uid', 'name', 'rating', 'text', 'ts'])
+        && request.resource.data.rating is int && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && request.resource.data.text is string && request.resource.data.text.size() <= 300
+        && request.resource.data.name is string && request.resource.data.name.size() <= 100
+        && exists(/databases/$(database)/documents/items/$(request.resource.data.code));
+      allow delete: if active() && (resource.data.uid == request.auth.uid || isStaff());
+    }
+
+    match /history/{id} {
+      allow read: if active() && (isStaff() || resource.data.uid == request.auth.uid);
+      // members can only log events about themselves (plus the "on hold for next person" notice)
+      allow create: if active() && request.resource.data.by == request.auth.uid
+        && (request.resource.data.uid == request.auth.uid || request.resource.data.k == 'hold' || isStaff());
+      allow update: if false;
+      allow delete: if active() && (resource.data.by == request.auth.uid || isAdmin());
+    }
+  }
+}
